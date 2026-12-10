@@ -27,6 +27,24 @@ celld opens two HTTP listeners and terminates TLS on neither.
 | `--listen` (public) | The deployed Worker | Terminate TLS and authenticate users in a proxy or the application. |
 | `--internal-listen` (default `127.0.0.1:0`, a free loopback port) | The peer protocol and the operator API | Restrict access to trusted operators and fleet nodes. Never expose it to the public internet. Use an encrypted overlay such as WireGuard or Tailscale when the network does not provide confidentiality. |
 
+### Workload identity tokens
+
+When `CELLD_WORKLOAD_TOKEN_DIR` is set, celld opens a third listener that
+serves workload identity tokens, such as Kubernetes projected ServiceAccount
+tokens, to Workers. A Worker cannot read files, so this is how it presents an
+audience-bound token on an outbound call.
+
+| Variable | Meaning |
+| --- | --- |
+| `CELLD_WORKLOAD_TOKEN_DIR` | Absolute directory. Token `NAME` is read from `DIR/NAME/token` on every request, so a rotated file is served at once. |
+| `CELLD_WORKLOAD_TOKENS` | Comma-separated names to serve (at most 16; lowercase letters, digits and `-`). No other file under the directory is served. |
+| `CELLD_WORKLOAD_TOKEN_LISTEN` | Loopback `IP:PORT`, default `127.0.0.1:9095`. celld refuses a non-loopback address or port 0. |
+
+A Worker fetches `http://127.0.0.1:9095/tokens/NAME`. The response is the token
+as `text/plain` with `Cache-Control: no-store`; an unknown name is 404 and a
+missing or unreadable file is 503. Every Worker on the node can fetch every
+token, so configure tokens only on fleets that run trusted scripts.
+
 `--advertise` gives peers the internal address. celld rejects an explicit
 `--advertise` or a non-loopback `--listen` without an explicit
 `--internal-listen`. celld cannot verify a hostname or a translated port, so

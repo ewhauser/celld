@@ -123,6 +123,7 @@ pub mod telemetry;
 pub mod wake;
 pub mod wake_entry;
 pub mod wake_format;
+pub mod workload_tokens;
 pub mod ws_client;
 pub mod ws_registry;
 
