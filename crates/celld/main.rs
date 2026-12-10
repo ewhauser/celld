@@ -3732,6 +3732,9 @@ async fn async_main(
             if let Err(error) = celld::workload_tokens::serve(token_listener, config).await {
                 tracing::error!(error = %format!("{error:#}"), "workload token listener stopped");
             }
+            // A node that keeps serving after its token listener is gone would
+            // report ready while every Worker's token fetch is refused.
+            exit_flushed(1);
         });
     }
     let mut adapter_credential_version = None;

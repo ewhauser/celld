@@ -13,6 +13,12 @@
 //! public and peer listeners, so neither of those can reach it. Only the names
 //! in `CELLD_WORKLOAD_TOKENS` are served, which keeps a request from naming any
 //! other file under the directory.
+//!
+//! A request must carry `Celld-Workload-Token: 1` and a `Host` of the listen
+//! address, the same defence cloud metadata servers use. A Worker that is
+//! tricked into following a redirect to this URL, or into fetching a name
+//! that resolves to loopback, sends neither, so it cannot be used to read a
+//! token on an attacker's behalf.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,7 +26,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context};
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -32,6 +38,8 @@ pub const TOKEN_FILE: &str = "token";
 /// serve anything far larger than that rather than stream an arbitrary file.
 const MAX_TOKEN_BYTES: u64 = 64 * 1024;
 const MAX_TOKENS: usize = 16;
+/// The header a caller must send with the value `1`.
+pub const REQUEST_HEADER: &str = "celld-workload-token";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -144,7 +152,21 @@ pub async fn serve(listener: tokio::net::TcpListener, config: Config) -> anyhow:
         .context("serve workload tokens")
 }
 
-async fn token(State(config): State<Arc<Config>>, Path(name): Path<String>) -> Response {
+async fn token(
+    State(config): State<Arc<Config>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if headers.get(REQUEST_HEADER).map(HeaderValue::as_bytes) != Some(b"1") {
+        return (
+            StatusCode::FORBIDDEN,
+            "send the header Celld-Workload-Token: 1\n",
+        )
+            .into_response();
+    }
+    if !host_allowed(&config, headers.get(header::HOST)) {
+        return (StatusCode::FORBIDDEN, "wrong host\n").into_response();
+    }
     let Some(path) = config.path(&name) else {
         return (StatusCode::NOT_FOUND, "unknown token\n").into_response();
     };
@@ -166,19 +188,45 @@ async fn token(State(config): State<Arc<Config>>, Path(name): Path<String>) -> R
     }
 }
 
+/// Only the listen address itself, or `localhost` on its port, may be named.
+/// A DNS name that resolves to loopback arrives with its own `Host`.
+fn host_allowed(config: &Config, host: Option<&HeaderValue>) -> bool {
+    let Some(host) = host.and_then(|host| host.to_str().ok()) else {
+        return false;
+    };
+    let port = config.listen.port();
+    host == config.listen.to_string()
+        || host == format!("localhost:{port}")
+        || (port == 80 && (host == config.listen.ip().to_string() || host == "localhost"))
+}
+
 #[allow(clippy::disallowed_methods)] // Kubelet-projected credentials are a host path, not node storage.
 async fn read_token(path: &std::path::Path) -> anyhow::Result<String> {
+    use tokio::io::AsyncReadExt;
     // The kubelet swaps an atomic symlink on rotation, so a fresh open always
-    // sees a complete token, never a partial write.
-    let metadata = tokio::fs::metadata(path)
+    // sees a complete token, never a partial write. Check and read the same
+    // open file, and never read past the cap, so neither a file that grows
+    // nor a FIFO or device under a misconfigured directory can stall or
+    // exhaust the node.
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("open {}", path.display()))?;
+    let metadata = file
+        .metadata()
         .await
         .with_context(|| format!("stat {}", path.display()))?;
-    if metadata.len() > MAX_TOKEN_BYTES {
-        bail!("{} is larger than {MAX_TOKEN_BYTES} bytes", path.display());
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
     }
-    let token = tokio::fs::read_to_string(path)
+    let mut bytes = Vec::new();
+    file.take(MAX_TOKEN_BYTES + 1)
+        .read_to_end(&mut bytes)
         .await
         .with_context(|| format!("read {}", path.display()))?;
+    if bytes.len() as u64 > MAX_TOKEN_BYTES {
+        bail!("{} is larger than {MAX_TOKEN_BYTES} bytes", path.display());
+    }
+    let token = String::from_utf8(bytes).map_err(|_| anyhow!("{} is not UTF-8", path.display()))?;
     let token = token.trim();
     if token.is_empty() {
         bail!("{} is empty", path.display());
@@ -254,15 +302,21 @@ mod tests {
         );
     }
 
-    async fn spawn(config: Config) -> String {
+    async fn spawn(mut config: Config) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        config.listen = listener.local_addr().unwrap();
+        let base = format!("http://{}", config.listen);
         tokio::spawn(serve(listener, config));
         base
     }
 
     async fn get(base: &str, path: &str) -> (StatusCode, Option<String>, String) {
-        let response = reqwest::get(format!("{base}{path}")).await.unwrap();
+        let response = reqwest::Client::new()
+            .get(format!("{base}{path}"))
+            .header(REQUEST_HEADER, "1")
+            .send()
+            .await
+            .unwrap();
         let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
         let cache = response
             .headers()
@@ -300,5 +354,34 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _, _) = get(&base, "/tokens/..%2Fsecret").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A redirected or naive fetch carries no request header.
+        let plain = reqwest::get(format!("{base}/tokens/callback"))
+            .await
+            .unwrap();
+        assert_eq!(plain.status().as_u16(), 403);
+        // A name that resolves to loopback carries its own Host.
+        let rebound = reqwest::Client::new()
+            .get(format!("{base}/tokens/callback"))
+            .header(REQUEST_HEADER, "1")
+            .header("host", "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebound.status().as_u16(), 403);
+    }
+
+    #[tokio::test]
+    async fn refuses_oversized_and_irregular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("big")).unwrap();
+        std::fs::write(
+            dir.path().join("big/token"),
+            vec![b'a'; MAX_TOKEN_BYTES as usize + 1],
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("dir/token")).unwrap();
+        assert!(read_token(&dir.path().join("big/token")).await.is_err());
+        assert!(read_token(&dir.path().join("dir/token")).await.is_err());
     }
 }

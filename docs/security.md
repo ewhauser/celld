@@ -40,10 +40,25 @@ audience-bound token on an outbound call.
 | `CELLD_WORKLOAD_TOKENS` | Comma-separated names to serve (at most 16; lowercase letters, digits and `-`). No other file under the directory is served. |
 | `CELLD_WORKLOAD_TOKEN_LISTEN` | Loopback `IP:PORT`, default `127.0.0.1:9095`. celld refuses a non-loopback address or port 0. |
 
-A Worker fetches `http://127.0.0.1:9095/tokens/NAME`. The response is the token
-as `text/plain` with `Cache-Control: no-store`; an unknown name is 404 and a
-missing or unreadable file is 503. Every Worker on the node can fetch every
-token, so configure tokens only on fleets that run trusted scripts.
+A Worker fetches `http://127.0.0.1:9095/tokens/NAME` with the header
+`Celld-Workload-Token: 1`. The response is the token as `text/plain` with
+`Cache-Control: no-store`; an unknown name is 404 and a missing or unreadable
+file is 503. A request without the header, or whose `Host` is not the listen
+address or `localhost` on its port, is 403. That keeps a Worker that follows an
+attacker's redirect, or fetches a name that resolves to loopback, from reading
+a token for the attacker. If the listener stops, celld exits.
+
+Who can read the tokens:
+
+- Every Worker on the node, including Worker Loader children that do not set
+  `globalOutbound: null`, and any raw TCP `connect()`. Configure tokens only on
+  fleets that run trusted code, and load untrusted children with
+  `globalOutbound: null` or a broker.
+- Every other container in the Pod, such as a mesh sidecar, because they share
+  its loopback.
+- Anyone who can port-forward to the Pod.
+- Under host networking, every process on the host. Do not use workload tokens
+  with host networking.
 
 `--advertise` gives peers the internal address. celld rejects an explicit
 `--advertise` or a non-loopback `--listen` without an explicit
