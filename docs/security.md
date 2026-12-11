@@ -27,6 +27,39 @@ celld opens two HTTP listeners and terminates TLS on neither.
 | `--listen` (public) | The deployed Worker | Terminate TLS and authenticate users in a proxy or the application. |
 | `--internal-listen` (default `127.0.0.1:0`, a free loopback port) | The peer protocol and the operator API | Restrict access to trusted operators and fleet nodes. Never expose it to the public internet. Use an encrypted overlay such as WireGuard or Tailscale when the network does not provide confidentiality. |
 
+### Workload identity tokens
+
+When `CELLD_WORKLOAD_TOKEN_DIR` is set, celld opens a third listener that
+serves workload identity tokens, such as Kubernetes projected ServiceAccount
+tokens, to Workers. A Worker cannot read files, so this is how it presents an
+audience-bound token on an outbound call.
+
+| Variable | Meaning |
+| --- | --- |
+| `CELLD_WORKLOAD_TOKEN_DIR` | Absolute directory. Token `NAME` is read from `DIR/NAME/token` on every request, so a rotated file is served at once. |
+| `CELLD_WORKLOAD_TOKENS` | Comma-separated names to serve (at most 16; lowercase letters, digits and `-`). No other file under the directory is served. |
+| `CELLD_WORKLOAD_TOKEN_LISTEN` | Loopback `IP:PORT`, default `127.0.0.1:9095`. celld refuses a non-loopback address or port 0. |
+
+A Worker fetches `http://127.0.0.1:9095/tokens/NAME` with the header
+`Celld-Workload-Token: 1`. The response is the token as `text/plain` with
+`Cache-Control: no-store`; an unknown name is 404 and a missing or unreadable
+file is 503. A request without the header, or whose `Host` is not the listen
+address or `localhost` on its port, is 403. That keeps a Worker that follows an
+attacker's redirect, or fetches a name that resolves to loopback, from reading
+a token for the attacker. If the listener stops, celld exits.
+
+Who can read the tokens:
+
+- Every Worker on the node, including Worker Loader children that do not set
+  `globalOutbound: null`, and any raw TCP `connect()`. Configure tokens only on
+  fleets that run trusted code, and load untrusted children with
+  `globalOutbound: null` or a broker.
+- Every other container in the Pod, such as a mesh sidecar, because they share
+  its loopback.
+- Anyone who can port-forward to the Pod.
+- Under host networking, every process on the host. Do not use workload tokens
+  with host networking.
+
 `--advertise` gives peers the internal address. celld rejects an explicit
 `--advertise` or a non-loopback `--listen` without an explicit
 `--internal-listen`. celld cannot verify a hostname or a translated port, so

@@ -3718,6 +3718,25 @@ async fn async_main(
     let listen = ingress.listen.to_string();
     let listener = ingress.listener;
     let internal_listener = internal.listener;
+    // Workload identity tokens for Workers, on their own loopback socket.
+    // Bound here, before the node can report ready, so a bad setting or a
+    // taken port fails startup instead of every token fetch.
+    if let Some(config) = celld::workload_tokens::Config::from_env()? {
+        let token_listener = celld::workload_tokens::bind(&config).await?;
+        tracing::info!(
+            listen = %config.listen,
+            tokens = %config.names.join(","),
+            "serving workload tokens on loopback"
+        );
+        tokio::spawn(async move {
+            if let Err(error) = celld::workload_tokens::serve(token_listener, config).await {
+                tracing::error!(error = %format!("{error:#}"), "workload token listener stopped");
+            }
+            // A node that keeps serving after its token listener is gone would
+            // report ready while every Worker's token fetch is refused.
+            exit_flushed(1);
+        });
+    }
     let mut adapter_credential_version = None;
     let managed_storage = if settings.control_plane {
         if let Some(spec) = settings.bucket.take() {
