@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.3-ewhauser.2](https://github.com/ewhauser/celld/compare/v0.6.3-ewhauser.1...v0.6.3-ewhauser.2) (2026-12-14)
+
+
+### Features
+
+* serve workload identity tokens to Workers on loopback ([#146](https://github.com/ewhauser/celld/issues/146)) ([3ae2148](https://github.com/ewhauser/celld/commit/3ae2148259237a6edc49b48199c81d3ad1a751ad))
+
 ## [0.6.3-ewhauser.1](https://github.com/ewhauser/celld/compare/v0.6.3-ewhauser.0...v0.6.3-ewhauser.1) (2026-10-25)
 
 
